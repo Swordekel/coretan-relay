@@ -2,8 +2,13 @@
  * Coretan Relay — Yjs WebSocket sync server di Cloudflare Workers.
  *
  * Setiap room (papan) dapet Durable Object isolated dengan persistent
- * storage via SQLite. State Yjs di-snapshot ke storage setiap update,
- * jadi user yang join belakangan tetap dapet history lengkap.
+ * storage. State Yjs di-snapshot ke storage setiap update jadi user yang
+ * join belakangan tetap dapet history.
+ *
+ * Pakai non-hibernation WebSocket API supaya:
+ * - In-memory Awareness konsisten antar koneksi
+ * - State doc tidak hilang antar message
+ * - Trade-off: DO billed selama koneksi aktif (acceptable di free tier)
  */
 import * as Y from 'yjs'
 import * as awarenessProtocol from 'y-protocols/awareness'
@@ -39,15 +44,13 @@ export default {
         JSON.stringify({
           status: 'ok',
           service: 'coretan-relay',
-          uptime: 'workers-edge',
+          edge: 'cloudflare-workers',
         }),
-        {
-          headers: { ...corsHeaders(), 'Content-Type': 'application/json' },
-        },
+        { headers: { ...corsHeaders(), 'Content-Type': 'application/json' } },
       )
     }
 
-    const roomName = url.pathname.slice(1)
+    const roomName = url.pathname.slice(1).trim()
     if (!roomName) {
       return new Response('Room name required (in URL path)', {
         status: 400,
@@ -65,79 +68,56 @@ export class YRoom implements DurableObject {
   state: DurableObjectState
   doc: Y.Doc
   awareness: awarenessProtocol.Awareness
-  initialized = false
-  // Track which awareness client IDs were introduced by each socket
+  connections = new Set<WebSocket>()
+  // Track awareness client IDs introduced by each socket
   socketClients = new Map<WebSocket, Set<number>>()
-  persistDebounced: number | null = null
+  initPromise: Promise<void>
 
   constructor(state: DurableObjectState) {
     this.state = state
     this.doc = new Y.Doc({ gc: true })
     this.awareness = new awarenessProtocol.Awareness(this.doc)
     this.awareness.setLocalState(null)
-
-    // Restore in-memory state from existing WebSocket connections (after hibernation)
-    for (const ws of state.getWebSockets()) {
-      this.socketClients.set(ws, new Set())
-    }
+    this.initPromise = this.init()
   }
 
-  async ensureInit(): Promise<void> {
-    if (this.initialized) return
-
-    await this.state.blockConcurrencyWhile(async () => {
-      if (this.initialized) return
-
-      // Hydrate dari storage
+  async init(): Promise<void> {
+    // Hydrate doc dari persistent storage
+    try {
       const stored = await this.state.storage.get<ArrayBuffer>('snapshot')
       if (stored) {
-        try {
-          Y.applyUpdate(this.doc, new Uint8Array(stored), 'storage')
-        } catch (e) {
-          console.error('Restore snapshot failed', e)
-        }
+        Y.applyUpdate(this.doc, new Uint8Array(stored), 'storage')
       }
+    } catch (e) {
+      console.error('init: failed to restore snapshot', e)
+    }
 
-      // Broadcast doc updates + persist
-      this.doc.on('update', (update: Uint8Array, origin: unknown) => {
-        if (origin !== 'storage') {
-          this.broadcastDocUpdate(update, origin)
-        }
-        this.schedulePersist()
-      })
-
-      // Broadcast awareness updates
-      this.awareness.on(
-        'update',
-        (
-          changes: { added: number[]; updated: number[]; removed: number[] },
-          origin: unknown,
-        ) => {
-          const changed = [
-            ...changes.added,
-            ...changes.updated,
-            ...changes.removed,
-          ]
-          this.broadcastAwarenessUpdate(changed, origin)
-        },
-      )
-
-      this.initialized = true
+    // Setelah hydrate, attach listeners
+    this.doc.on('update', (update: Uint8Array, origin: unknown) => {
+      if (origin !== 'storage') {
+        this.broadcastDocUpdate(update, origin)
+      }
+      // Persist setiap update — fire and forget
+      void this.persistSnapshot()
     })
+
+    this.awareness.on(
+      'update',
+      (
+        changes: { added: number[]; updated: number[]; removed: number[] },
+        origin: unknown,
+      ) => {
+        const changed = [
+          ...changes.added,
+          ...changes.updated,
+          ...changes.removed,
+        ]
+        this.broadcastAwarenessUpdate(changed, origin)
+      },
+    )
   }
 
-  /** Debounced storage write — batch updates ke 1 write per 500ms */
-  schedulePersist() {
-    if (this.persistDebounced !== null) return
-    this.persistDebounced = setTimeout(() => {
-      this.persistDebounced = null
-      this.persistSnapshot().catch((e) =>
-        console.error('Persist failed', e),
-      )
-    }, 500) as unknown as number
-  }
-
-  async persistSnapshot() {
+  async persistSnapshot(): Promise<void> {
     try {
       const snap = Y.encodeStateAsUpdate(this.doc)
       await this.state.storage.put('snapshot', snap.buffer)
@@ -154,23 +134,35 @@ export class YRoom implements DurableObject {
       })
     }
 
-    await this.ensureInit()
+    await this.initPromise
 
     const pair = new WebSocketPair()
     const client = pair[0]
     const server = pair[1]
 
-    // Hibernation API — free CPU saat idle, scale better
-    this.state.acceptWebSocket(server)
+    server.accept()
+    this.connections.add(server)
     this.socketClients.set(server, new Set())
 
-    // Send sync step 1 ke koneksi baru
+    server.addEventListener('message', (event) => {
+      void this.handleMessage(server, event.data)
+    })
+
+    server.addEventListener('close', () => {
+      this.handleClose(server)
+    })
+
+    server.addEventListener('error', () => {
+      this.handleClose(server)
+    })
+
+    // Sync step 1 — server kirim state vector-nya ke client baru
     const e1 = encoding.createEncoder()
     encoding.writeVarUint(e1, MESSAGE_SYNC)
     syncProtocol.writeSyncStep1(e1, this.doc)
     server.send(encoding.toUint8Array(e1))
 
-    // Send current awareness state
+    // Kirim current awareness state (jika ada user lain)
     const awarenessStates = this.awareness.getStates()
     if (awarenessStates.size > 0) {
       const e2 = encoding.createEncoder()
@@ -188,13 +180,20 @@ export class YRoom implements DurableObject {
     return new Response(null, { status: 101, webSocket: client })
   }
 
-  async webSocketMessage(ws: WebSocket, msg: ArrayBuffer | string) {
+  async handleMessage(ws: WebSocket, msg: unknown): Promise<void> {
     if (typeof msg === 'string') return
-    await this.ensureInit()
+
+    let buffer: Uint8Array
+    if (msg instanceof ArrayBuffer) {
+      buffer = new Uint8Array(msg)
+    } else if (msg instanceof Uint8Array) {
+      buffer = msg
+    } else {
+      return
+    }
 
     try {
-      const data = new Uint8Array(msg)
-      const decoder = decoding.createDecoder(data)
+      const decoder = decoding.createDecoder(buffer)
       const messageType = decoding.readVarUint(decoder)
 
       switch (messageType) {
@@ -213,7 +212,6 @@ export class YRoom implements DurableObject {
           awarenessProtocol.applyAwarenessUpdate(this.awareness, update, ws)
           const after = new Set(this.awareness.getStates().keys())
 
-          // Track client IDs introduced by this socket — biar bisa di-cleanup saat disconnect
           const tracked = this.socketClients.get(ws) ?? new Set<number>()
           after.forEach((c) => {
             if (!before.has(c)) tracked.add(c)
@@ -223,12 +221,11 @@ export class YRoom implements DurableObject {
         }
       }
     } catch (e) {
-      console.error('Message error', e)
+      console.error('handleMessage error', e)
     }
   }
 
-  async webSocketClose(ws: WebSocket) {
-    await this.ensureInit()
+  handleClose(ws: WebSocket) {
     const clients = this.socketClients.get(ws)
     if (clients && clients.size > 0) {
       awarenessProtocol.removeAwarenessStates(
@@ -238,10 +235,7 @@ export class YRoom implements DurableObject {
       )
     }
     this.socketClients.delete(ws)
-  }
-
-  async webSocketError(ws: WebSocket) {
-    await this.webSocketClose(ws)
+    this.connections.delete(ws)
   }
 
   broadcastDocUpdate(update: Uint8Array, origin: unknown) {
@@ -265,12 +259,12 @@ export class YRoom implements DurableObject {
   }
 
   broadcast(data: Uint8Array, origin: unknown) {
-    for (const ws of this.state.getWebSockets()) {
+    for (const ws of this.connections) {
       if (ws === origin) continue
       try {
         ws.send(data)
       } catch {
-        // ignore broken sockets — webSocketClose akan dipanggil
+        // socket might be broken — close handler akan cleanup
       }
     }
   }
