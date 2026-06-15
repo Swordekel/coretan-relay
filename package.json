@@ -1,0 +1,18 @@
+{
+  "name": "coretan-relay",
+  "version": "1.0.0",
+  "description": "y-websocket relay server untuk Coretan whiteboard. Deploy ke Render free tier.",
+  "private": true,
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node server.cjs"
+  },
+  "dependencies": {
+    "y-websocket": "^2.0.4",
+    "yjs": "^13.6.27",
+    "ws": "^8.18.0"
+  },
+  "license": "MIT"
+}
