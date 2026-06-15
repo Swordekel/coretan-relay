@@ -1,46 +1,56 @@
 # 🛜 Coretan Relay
 
-WebSocket sync server untuk [Coretan](https://github.com/Swordekel/coretan) — whiteboard kolaboratif real-time.
+Yjs WebSocket sync relay untuk [Coretan](https://github.com/Swordekel/coretan) whiteboard.
+
+Deploy ke **Cloudflare Workers + Durable Objects** — free, always-on, scalable globally via CF edge network.
 
 ## Apa ini?
 
-Server `y-websocket` sederhana yang nge-relay update Yjs antar device. Karena WebRTC P2P sering gagal cross-NAT (HP di mobile data ↔ laptop di WiFi rumah), server ini jadi titik temu yang reliable.
+Setiap papan (room) di Coretan dapet 1 Durable Object instance. Worker handle WebSocket connections, broadcast updates antar peer, dan persist Yjs doc state ke storage SQLite. Hasilnya:
 
-## Deploy ke Render (Free)
+- ✅ Real-time sync cross-device tanpa NAT issues
+- ✅ Late joiner liat history coretan sebelumnya
+- ✅ Persistent state (papan tetap ada walau semua user offline)
+- ✅ Free 100k requests/day + 1M DO ops/month (cukup banget)
+- ✅ No sleep, no cold start
 
-1. Sign up di [render.com](https://render.com) — gratis, gak butuh CC, login pakai GitHub
-2. Klik **"New +" → "Web Service"**
-3. Connect repo ini: **`Swordekel/coretan-relay`**
-4. Render auto-detect setting dari `render.yaml`:
-   - Runtime: Node
-   - Plan: **Free**
-   - Region: Singapore
-   - Start command: `npm start`
-5. Klik **"Create Web Service"**
-6. Tunggu deploy ~3 menit
-7. Catat URL-nya (format: `https://coretan-relay-XXXX.onrender.com`)
+## Deploy
 
-## Catatan Free Tier
+1. Sign up di [cloudflare.com](https://cloudflare.com) — gratis, gak butuh CC untuk Workers free tier
+2. Login via CLI:
+   ```bash
+   npm install
+   npx wrangler login
+   ```
+   (akan buka browser, klik authorize)
+3. Deploy:
+   ```bash
+   npx wrangler deploy
+   ```
+4. URL output akan kayak: `https://coretan-relay.<username>.workers.dev`
+5. Pakai URL itu di Coretan: `wss://coretan-relay.<username>.workers.dev`
 
-- ✅ 750 jam/bulan free (cukup untuk 1 service 24/7)
-- ⚠️ Sleep setelah 15 menit idle → cold start ~30 detik kalau lama gak dipake
-- 💾 Yjs doc state in-memory only (client punya IndexedDB backup)
-
-Untuk production yang gak boleh ada cold start, upgrade ke Render Starter ($7/bulan) atau migrate ke Cloudflare Workers + Durable Objects.
-
-## Run Lokal
+## Run Lokal (Dev)
 
 ```bash
 npm install
-npm start
-# → ws://localhost:1234
+npm run dev
+# → ws://localhost:8787
 ```
+
+## Limitasi Free Tier
+
+- 100,000 requests/day (1 WebSocket = 1 request)
+- 1M Durable Object operations/month
+- 5GB storage per DO
+- Untuk portofolio/personal: lebih dari cukup
 
 ## Stack
 
-- `y-websocket` — Yjs official websocket sync server
-- `ws` — WebSocket library
-- Node.js 20+
+- [Yjs](https://github.com/yjs/yjs) — CRDT untuk shared state
+- [y-protocols](https://github.com/yjs/y-protocols) — sync & awareness protocol
+- [Cloudflare Workers](https://workers.cloudflare.com/) — serverless edge runtime
+- [Durable Objects](https://developers.cloudflare.com/durable-objects/) — stateful WebSocket coordination
 
 ## Lisensi
 

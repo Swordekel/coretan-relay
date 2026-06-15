@@ -1,18 +1,23 @@
 {
   "name": "coretan-relay",
   "version": "1.0.0",
-  "description": "y-websocket relay server untuk Coretan whiteboard. Deploy ke Render free tier.",
+  "description": "Yjs WebSocket sync relay untuk Coretan whiteboard. Cloudflare Workers + Durable Objects.",
   "private": true,
-  "engines": {
-    "node": ">=20"
-  },
+  "type": "module",
   "scripts": {
-    "start": "node server.cjs"
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20240924.0",
+    "typescript": "^5.5.4",
+    "wrangler": "^3.80.0"
   },
   "dependencies": {
-    "y-websocket": "^2.0.4",
-    "yjs": "^13.6.27",
-    "ws": "^8.18.0"
+    "lib0": "^0.2.99",
+    "y-protocols": "^1.0.6",
+    "yjs": "^13.6.27"
   },
   "license": "MIT"
 }
